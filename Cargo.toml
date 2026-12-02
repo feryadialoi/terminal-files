@@ -1,0 +1,28 @@
+[package]
+name = "terminal-files"
+version = "0.1.0"
+edition = "2024"
+description = "A terminal file explorer with text (TUI) previews or high fidelity kitty graphics previews"
+license = "MIT"
+
+[[bin]]
+name = "tfx"
+path = "src/main.rs"
+
+[dependencies]
+ratatui = "0.30"
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif", "webp", "bmp", "tiff", "ico"] }
+flate2 = "1"
+base64 = "0.22"
+syntect = { version = "5", default-features = false, features = ["default-fancy"] }
+libc = "0.2"
+unicode-width = "0.2"
+
+[profile.release]
+lto = "thin"
+strip = true
+debug = false
+codegen-units = 4
+
+[profile.dev]
+debug = false
