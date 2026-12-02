@@ -37,6 +37,40 @@ pub fn draw(f: &mut Frame, app: &mut App) {
     }
     app.areas.parent = parent;
     app.areas.current = current;
+
+    // KITTY mode: the widgets above measured the layout and scrolled the lists; now the
+    // whole screen is drawn again in pixels and the cells become image placeholders.
+    if app.gfx == GfxMode::Kitty
+        && let Some(mut hifi) = app.hifi.take()
+    {
+        let (uploads, deletes) = hifi.render(app, f.area());
+        if !uploads.is_empty() {
+            // Before ratatui flushes this frame, so every placeholder has its image.
+            let mut out = std::io::stdout();
+            let _ = std::io::Write::write_all(&mut out, &uploads);
+            let _ = std::io::Write::flush(&mut out);
+        }
+        // Old tiles go after this frame replaced them on screen.
+        app.queue(deletes);
+        hifi.place(f.buffer_mut());
+        app.hifi = Some(hifi);
+        if !app.help {
+            draw_kitty_image(f, app);
+        }
+    }
+}
+
+/// Placeholder cells for the previewed image, on top of the hifi tiles.
+fn draw_kitty_image(f: &mut Frame, app: &App) {
+    let Some((key, content)) = &app.preview else { return };
+    if app.current().is_none_or(|e| e.path != key.path) {
+        return;
+    }
+    if let Content::Image { data: ImageData::Kitty { cols, rows, .. }, .. } = &**content
+        && let Some(id) = app.kitty_id(key)
+    {
+        draw_placeholders(f.buffer_mut(), centered(app.areas.preview, *cols, *rows), id);
+    }
 }
 
 fn card(title: String, focused: bool) -> Block<'static> {
@@ -47,7 +81,7 @@ fn card(title: String, focused: bool) -> Block<'static> {
         .title(Line::from(Span::styled(format!(" {title} "), Style::new().fg(color).add_modifier(Modifier::BOLD))))
 }
 
-fn display_path(path: &std::path::Path) -> String {
+pub fn display_path(path: &std::path::Path) -> String {
     let s = path.display().to_string();
     match std::env::var("HOME") {
         Ok(home) if !home.is_empty() && s.starts_with(&home) => format!("~{}", &s[home.len()..]),
@@ -209,7 +243,7 @@ fn draw_preview(f: &mut Frame, app: &mut App, area: Rect) {
     }
 }
 
-fn centered(area: Rect, cols: u16, rows: u16) -> Rect {
+pub fn centered(area: Rect, cols: u16, rows: u16) -> Rect {
     let w = cols.min(area.width);
     let h = rows.min(area.height);
     Rect::new(area.x + (area.width - w) / 2, area.y + (area.height - h) / 2, w, h)
@@ -301,7 +335,7 @@ fn draw_status(f: &mut Frame, app: &App, area: Rect) {
     f.render_widget(Paragraph::new(Line::from(right)).alignment(Alignment::Right), area);
 }
 
-const HELP: [(&str, &str); 22] = [
+pub const HELP: [(&str, &str); 22] = [
     ("j k ↑ ↓", "move"),
     ("h ← ⌫", "parent folder"),
     ("l →", "enter folder"),

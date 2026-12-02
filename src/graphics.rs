@@ -70,11 +70,23 @@ pub fn probe() -> Caps {
         }
     }
 
+    if let Some((w, h)) = cell_size_override() {
+        caps.cell_w = w;
+        caps.cell_h = h;
+    }
     if caps.cell_w == 0 || caps.cell_h == 0 {
         caps.cell_w = 8;
         caps.cell_h = 16;
     }
     caps
+}
+
+/// `TFX_CELL_SIZE=WxH`, for terminals that report no cell size or a wrong one.
+pub fn cell_size_override() -> Option<(u16, u16)> {
+    let v = std::env::var("TFX_CELL_SIZE").ok()?;
+    let (w, h) = v.split_once('x')?;
+    let (w, h) = (w.trim().parse().ok()?, h.trim().parse().ok()?);
+    (w > 0 && h > 0).then_some((w, h))
 }
 
 fn read_until_da1(timeout: Duration) -> String {
@@ -194,6 +206,21 @@ pub fn placeholder(row: u16, col: u16) -> String {
     s.push(DIACRITICS[row as usize]);
     s.push(DIACRITICS[col as usize]);
     s
+}
+
+static NEXT_ID: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
+/// A fresh image id. Ids start from a per-process base so two explorers in one terminal
+/// never share images, and stay within 24 bits for the foreground color.
+pub fn alloc_id() -> u32 {
+    use std::sync::atomic::Ordering;
+    let _ = NEXT_ID.compare_exchange(0, (std::process::id() % 0x8000) * 0x100 + 1, Ordering::Relaxed, Ordering::Relaxed);
+    loop {
+        let id = NEXT_ID.fetch_add(1, Ordering::Relaxed) & 0xFF_FFFF;
+        if id != 0 {
+            return id;
+        }
+    }
 }
 
 /// Image ids ride in the 24-bit foreground color, so they stay below 2^24 and above 0.

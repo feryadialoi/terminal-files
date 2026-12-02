@@ -92,7 +92,8 @@ pub struct App {
     pub areas: Areas,
     kitty_ids: HashMap<Key, u32>,
     kitty_order: VecDeque<Key>,
-    next_id: u32,
+    /// The pixel renderer for KITTY mode; None when no usable font was found.
+    pub hifi: Option<crate::hifi::Renderer>,
     /// Graphics escapes to write before the next frame.
     out: Vec<u8>,
     pub help: bool,
@@ -106,8 +107,7 @@ pub struct App {
 impl App {
     pub fn new(start: PathBuf, caps: Caps, gfx: GfxMode, hidden: bool) -> App {
         let (req_tx, res_rx) = preview::spawn();
-        // Ids differ per process so two explorers in one terminal never share images.
-        let next_id = (std::process::id() % 0x8000) * 0x100 + 1;
+        let transfer = Transfer::detect();
         let (cwd, select) = if start.is_dir() {
             (start, None)
         } else {
@@ -131,7 +131,7 @@ impl App {
             remembered: HashMap::new(),
             gfx,
             caps,
-            transfer: Transfer::detect(),
+            transfer,
             preview: None,
             pending: None,
             cache: HashMap::new(),
@@ -140,7 +140,7 @@ impl App {
             areas: Areas::default(),
             kitty_ids: HashMap::new(),
             kitty_order: VecDeque::new(),
-            next_id,
+            hifi: crate::hifi::Renderer::new(transfer),
             out: Vec::new(),
             help: false,
             quit: false,
@@ -418,6 +418,9 @@ impl App {
     }
 
     fn on_resize(&mut self) {
+        if graphics::cell_size_override().is_some() {
+            return;
+        }
         if let Ok(ws) = ratatui::crossterm::terminal::window_size()
             && ws.width > 0
             && ws.columns > 0
@@ -600,6 +603,12 @@ impl App {
             GfxMode::Kitty => GfxMode::Tui,
             GfxMode::Tui => GfxMode::Kitty,
         };
+        if self.gfx == GfxMode::Tui
+            && let Some(hifi) = &mut self.hifi
+        {
+            let freed = hifi.release();
+            self.out.extend(freed);
+        }
         if self.gfx == GfxMode::Kitty && !self.caps.kitty {
             self.info("this terminal did not answer the kitty graphics query; images may not show".into());
         } else {
@@ -669,13 +678,16 @@ impl App {
             {
                 self.out.extend(graphics::kitty_delete(id));
             }
-            let id = self.next_id;
-            self.next_id = if self.next_id >= 0xFF_FFFF { 1 } else { self.next_id + 1 };
+            let id = graphics::alloc_id();
             self.out.extend(graphics::kitty_upload(id, rgba, *w, *h, *cols, *rows, self.transfer));
             self.kitty_ids.insert(key.clone(), id);
             self.kitty_order.push_back(key.clone());
         }
         self.preview = Some((key, content));
+    }
+
+    pub fn preview_pending(&self) -> bool {
+        self.pending.is_some()
     }
 
     pub fn kitty_id(&self, key: &Key) -> Option<u32> {
@@ -697,6 +709,14 @@ impl App {
         self.kitty_ids.clear();
         self.kitty_order.clear();
         self.preview = None;
+        if let Some(hifi) = &mut self.hifi {
+            out.extend(hifi.release());
+        }
         out
+    }
+
+    /// Escapes to send before the next frame.
+    pub fn queue(&mut self, bytes: Vec<u8>) {
+        self.out.extend(bytes);
     }
 }

@@ -14,20 +14,18 @@ A three-column file explorer for the terminal, written in Rust.
 
 ## Two display modes
 
-| Mode | Images | Needs |
+| Mode | What it draws | Needs |
 |---|---|---|
-| `KITTY` | real pixels through the kitty graphics protocol, scaled 1:1 onto the cell grid | kitty, Ghostty, Rex, or another terminal with kitty Unicode placeholders |
-| `TUI` | true color half blocks (two pixels per cell) | any 24-bit color terminal |
+| `KITTY` | the whole explorer in pixels: system fonts (SF Pro, SF Mono, CJK fallback), vector file and folder icons, rounded cards and selection, key-cap help, full resolution image previews, code at real line height | kitty, Ghostty, Rex, or another terminal with kitty Unicode placeholders |
+| `TUI` | text cells with true color; images as half blocks (two pixels per cell) | any 24-bit color terminal |
 
 `--mode auto` (the default) asks the terminal whether it answers the kitty graphics
 query and picks `KITTY` when it does. Press `m` to switch at any time.
 
-Images are uploaded once, then drawn with Unicode placeholder cells (`U+10EEEE`), so the
-terminal treats them as text: scrolling, popups and redraws send no image data again.
-That keeps remote sessions (SSH, Tailscale) light.
-
-Text files get syntax highlighting (syntect), folders show their contents, and binary
-files show their type and size.
+In `KITTY` mode each frame is cut into tiles one cell row high. Only tiles whose pixels
+changed are uploaded, and they are drawn with Unicode placeholder cells (`U+10EEEE`), so
+moving the selection sends the rows that changed plus the new preview, never the whole
+screen. Rows stay on the cell grid, so the mouse works the same in both modes.
 
 ## Install
 
@@ -83,3 +81,6 @@ the parent column goes up.
 | Variable | Effect |
 |---|---|
 | `TFX_KITTY_TRANSFER=file` | upload images through temporary files instead of the pty (local terminals only) |
+| `TFX_CELL_SIZE=WxH` | cell size in pixels, for terminals that report none or a wrong one |
+| `TFX_FONT`, `TFX_MONO_FONT` | font files for `KITTY` mode |
+| `TFX_FRAME_DUMP=file.png` | save each `KITTY` frame as a PNG |

@@ -2,6 +2,7 @@ mod app;
 mod diacritics;
 mod fs;
 mod graphics;
+mod hifi;
 mod preview;
 mod ui;
 
@@ -31,6 +32,8 @@ options:
 
 environment:
   TFX_KITTY_TRANSFER=file   send images through temporary files (local terminals only)
+  TFX_CELL_SIZE=WxH         cell size in pixels, when the terminal reports a wrong one
+  TFX_FONT, TFX_MONO_FONT   font files for KITTY mode
 ";
 
 struct Args {
@@ -111,6 +114,20 @@ fn run(terminal: &mut DefaultTerminal, app: &mut App) -> io::Result<()> {
             let mut stdout = io::stdout();
             stdout.write_all(&out)?;
             stdout.flush()?;
+        }
+        // Ask for the selection's preview before drawing and give it a moment, so a move
+        // draws one finished frame instead of a blank preview followed by the real one.
+        app.sync_preview();
+        if app.preview_pending()
+            && let Ok(result) = app.res_rx.recv_timeout(Duration::from_millis(80))
+        {
+            app.on_preview(result);
+            let out = app.take_output();
+            if !out.is_empty() {
+                let mut stdout = io::stdout();
+                stdout.write_all(&out)?;
+                stdout.flush()?;
+            }
         }
         terminal.draw(|f| ui::draw(f, app))?;
         // The draw measured the preview area; asking for a preview may hit the cache
