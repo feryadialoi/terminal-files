@@ -37,13 +37,28 @@ screen. Rows stay on the cell grid, so the mouse works the same in both modes.
 ## Install
 
 ```sh
-cargo install --path .
+curl -fsSL https://raw.githubusercontent.com/feryadialoi/terminal-files/main/install.sh | sh
 ```
+
+This downloads the latest prebuilt binary for macOS (Apple silicon or Intel) or Linux
+(x86_64 or arm64), checks its SHA-256 sum and puts `tfx` in `~/.local/bin`. Add
+`-s -- --build` to build from source with cargo instead (it downloads the source archive,
+no git clone), or `-s -- --dir DIR` to install elsewhere.
+
+Update later with `tfx update`: it checks the latest release and, when it is newer, runs
+the same script for the folder `tfx` is in.
+
+From a checkout: `cargo install --path .`
+
+## License
+
+MIT, see [LICENSE](LICENSE).
 
 ## Use
 
 ```sh
 tfx [--mode auto|kitty|tui] [--hidden] [--choosedir FILE] [path]
+tfx update
 ```
 
 Change the shell's folder on exit:

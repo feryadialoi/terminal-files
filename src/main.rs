@@ -18,10 +18,20 @@ use ratatui::crossterm::execute;
 use app::{Action, App};
 use graphics::GfxMode;
 
+/// The release version (set by the release workflow), or the crate's for local builds.
+const VERSION: &str = match option_env!("TFX_VERSION") {
+    Some(v) => v,
+    None => env!("CARGO_PKG_VERSION"),
+};
+
+const REPO: &str = "https://github.com/feryadialoi/terminal-files";
+const INSTALL_SH: &str = "https://raw.githubusercontent.com/feryadialoi/terminal-files/main/install.sh";
+
 const USAGE: &str = "\
 tfx: terminal file explorer
 
 usage: tfx [options] [path]
+       tfx update             install the latest release in place of this tfx
 
 options:
   --mode auto|kitty|tui   image previews through kitty graphics, or text only (default auto)
@@ -54,7 +64,7 @@ fn parse_args() -> Result<Args, String> {
                 std::process::exit(0);
             }
             "-V" | "--version" => {
-                println!("tfx {}", env!("CARGO_PKG_VERSION"));
+                println!("tfx {VERSION}");
                 std::process::exit(0);
             }
             "--hidden" => args.hidden = true,
@@ -74,7 +84,48 @@ fn parse_args() -> Result<Args, String> {
     Ok(args)
 }
 
+/// `tfx update`: runs install.sh for the folder this tfx is in, so the download and its
+/// checksum check live in one place.
+fn update() -> ! {
+    let dir = std::env::current_exe()
+        .and_then(std::fs::canonicalize)
+        .ok()
+        .and_then(|p| p.parent().map(std::path::Path::to_path_buf))
+        .unwrap_or_else(|| PathBuf::from(format!("{}/.local/bin", std::env::var("HOME").unwrap_or_default())));
+    // The latest release's tag, from where /releases/latest redirects.
+    let latest = Command::new("curl")
+        .args(["-fsSI", "-o", "/dev/null", "-w", "%{redirect_url}", &format!("{REPO}/releases/latest")])
+        .output()
+        .ok()
+        .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+        .and_then(|url| url.rsplit('/').next().map(str::to_string))
+        .filter(|tag| tag.starts_with('v'));
+    let Some(latest) = latest else {
+        eprintln!("tfx update: could not find the latest release at {REPO}/releases");
+        std::process::exit(1);
+    };
+    if latest.trim_start_matches('v') == VERSION {
+        println!("tfx {VERSION} is the latest release");
+        std::process::exit(0);
+    }
+    println!("updating tfx {VERSION} to {} in {}", latest.trim_start_matches('v'), dir.display());
+    let status = Command::new("sh")
+        .args(["-c", &format!("curl -fsSL {INSTALL_SH} | sh -s -- --dir \"$1\""), "sh"])
+        .arg(&dir)
+        .status();
+    std::process::exit(match status {
+        Ok(s) => s.code().unwrap_or(1),
+        Err(e) => {
+            eprintln!("tfx update: {e}");
+            1
+        }
+    });
+}
+
 fn main() -> io::Result<()> {
+    if std::env::args().nth(1).as_deref() == Some("update") {
+        update();
+    }
     let args = match parse_args() {
         Ok(a) => a,
         Err(e) => {
