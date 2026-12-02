@@ -15,7 +15,7 @@ use ratatui::layout::Rect;
 use ratatui::style::Color;
 use tiny_skia::{FillRule, Paint, Path, PathBuilder, Pixmap, Stroke, Transform};
 
-use crate::app::{App, ClipOp};
+use crate::app::{App, ClipOp, PixelList, TreeInfo};
 use crate::fs::{self as xfs, Entry};
 use crate::graphics::{self, Transfer};
 use crate::preview::{Content, ImageData};
@@ -196,6 +196,14 @@ impl Glyphs {
     }
 }
 
+/// A card's drawable box in pixels.
+struct CardBox {
+    x0: f32,
+    x1: f32,
+    top: f32,
+    bottom: f32,
+}
+
 struct Run {
     face: Face,
     gid: GlyphId,
@@ -217,6 +225,8 @@ pub struct Renderer {
     transfer: Transfer,
     /// Scale factor for margins and radii, 1.0 at an 18 px cell height.
     s: f32,
+    /// List row height in pixels.
+    row_h: f32,
     ui: f32,
     small: f32,
     mono: f32,
@@ -292,6 +302,7 @@ impl Renderer {
             tiles: Vec::new(),
             transfer,
             s: 1.0,
+            row_h: 16.0,
             ui: 9.0,
             small: 8.0,
             mono: 9.0,
@@ -323,8 +334,10 @@ impl Renderer {
         row as f32 * self.ch as f32
     }
 
-    /// Draws the frame. Returns uploads (send before the frame) and deletes (send after).
-    pub fn render(&mut self, app: &App, area: Rect) -> (Vec<u8>, Vec<u8>) {
+    /// Draws the frame, records the pixel list layout in `app` (for mouse hits, paging
+    /// and the preview image area), and returns uploads (send before the frame) and
+    /// deletes (send after).
+    pub fn render(&mut self, app: &mut App, area: Rect) -> (Vec<u8>, Vec<u8>) {
         let (cw, ch) = (app.caps.cell_w as u32, app.caps.cell_h as u32);
         let mut deletes = Vec::new();
         if (area.width, area.height, cw, ch) != (self.cols, self.rows, self.cw, self.ch) {
@@ -336,20 +349,27 @@ impl Renderer {
             (self.cols, self.rows, self.cw, self.ch) = (area.width, area.height, cw, ch);
             self.tiles = vec![0; self.tiles_x() as usize * self.rows as usize];
         }
-        self.s = ch as f32 / 18.0;
-        self.ui = ch as f32 * 0.52;
-        self.small = ch as f32 * 0.45;
-        self.mono = ch as f32 * 0.46;
+        // Rows are pixels, not cells: zoom 1 makes a row one cell high with text the size
+        // of the terminal's own.
+        self.row_h = (ch as f32 * app.zoom).round();
+        self.s = self.row_h / 18.0;
+        self.ui = self.row_h * 0.7;
+        self.small = self.row_h * 0.6;
+        self.mono = self.row_h * 0.66;
 
         self.pix.fill(tiny_skia::Color::from_rgba8(BG.0, BG.1, BG.2, 255));
-        self.header(app);
-        self.parent_card(app);
-        self.current_card(app);
-        self.preview_card(app);
-        self.status(app);
+        let bar = app.bar as f32 * ch as f32;
+        self.header(app, (0.0, bar));
+        let parent = self.parent_card(app);
+        let current = self.current_card(app);
+        let preview = self.preview_card(app);
+        self.status(app, (self.y(self.rows) - bar, bar));
         if app.help {
             self.help();
         }
+        app.hifi_parent = Some(parent);
+        app.hifi_list = Some(current);
+        app.areas.preview = preview;
         if let Ok(path) = std::env::var("TFX_FRAME_DUMP") {
             self.dump(app, &path);
         }
@@ -495,10 +515,10 @@ impl Renderer {
         self.layout(s, face, size).1
     }
 
-    /// The baseline that centers `face` at `size` vertically in cell row `row`.
-    fn baseline(&self, row: u16, face: Face, size: f32) -> f32 {
+    /// The baseline that centers `face` at `size` in the band `top`..`top + h`.
+    fn baseline(&self, top: f32, h: f32, face: Face, size: f32) -> f32 {
         let (asc, desc) = self.glyphs.metrics(face, size);
-        (self.y(row) + (self.ch as f32 - (asc - desc)) / 2.0 + asc).round()
+        (top + (h - (asc - desc)) / 2.0 + asc).round()
     }
 
     /// Draws `s` from `x` and returns its width. Text wider than `max_w` ends in an
@@ -535,17 +555,24 @@ impl Renderer {
         drawn
     }
 
-    /// Text in a cell row, vertically centered.
+    /// Text vertically centered in the band `top`..`top + h`.
     #[allow(clippy::too_many_arguments)]
-    fn row_text(&mut self, s: &str, face: Face, size: f32, c: Rgb, x: f32, row: u16, max_w: f32) -> f32 {
-        let b = self.baseline(row, face, size);
+    fn band_text(&mut self, s: &str, face: Face, size: f32, c: Rgb, x: f32, band: (f32, f32), max_w: f32) -> f32 {
+        let b = self.baseline(band.0, band.1, face, size);
         self.text(s, face, size, c, x, b, max_w, true)
     }
 
-    fn row_text_right(&mut self, s: &str, face: Face, size: f32, c: Rgb, right: f32, row: u16) -> f32 {
+    #[allow(clippy::too_many_arguments)]
+    fn band_text_right(&mut self, s: &str, face: Face, size: f32, c: Rgb, right: f32, band: (f32, f32)) -> f32 {
         let w = self.measure(s, face, size);
-        self.row_text(s, face, size, c, right - w, row, w + 1.0);
+        self.band_text(s, face, size, c, right - w, band, w + 1.0);
         w
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn band_text_center(&mut self, s: &str, face: Face, size: f32, c: Rgb, x0: f32, x1: f32, band: (f32, f32)) {
+        let w = self.measure(s, face, size).min(x1 - x0 - 20.0 * self.s);
+        self.band_text(s, face, size, c, (x0 + x1 - w) / 2.0, band, w + 1.0);
     }
 
     // ---- icons -----------------------------------------------------------------------
@@ -606,36 +633,43 @@ impl Renderer {
 
     // ---- regions ---------------------------------------------------------------------
 
-    fn header(&mut self, app: &App) {
+    fn header(&mut self, app: &App, band: (f32, f32)) {
         let s = self.s;
         let width = self.x(self.cols);
         let label = app.gfx.label();
-        let lw = self.measure(label, Face::Bold, self.small);
-        let pill_w = lw + 18.0 * s;
-        let pill_h = self.ch as f32 - 6.0 * s;
-        let pill_x = width - pill_w - 8.0 * s;
-        self.fill_rr(pill_x, 3.0 * s, pill_w, pill_h, pill_h / 2.0, IMAGE, 255);
-        self.row_text(label, Face::Bold, self.small, BG, pill_x + 9.0 * s, 0, lw + 1.0);
+        let size = self.small;
+        let lw = self.measure(label, Face::Bold, size);
+        let pill_w = lw + 20.0 * s;
+        let pill_h = (self.row_h * 0.86).min(band.1 - 4.0 * s);
+        let pill_x = width - pill_w - 10.0 * s;
+        let pill_y = band.0 + (band.1 - pill_h) / 2.0;
+        self.fill_rr(pill_x, pill_y, pill_w, pill_h, pill_h / 2.0, IMAGE, 255);
+        self.band_text(label, Face::Bold, size, BG, pill_x + 10.0 * s, (pill_y, pill_h), lw + 1.0);
+        let zoom = format!("{:.0}%", app.zoom * 100.0);
+        let zw = self.measure(&zoom, Face::Ui, size);
+        let zoom_x = pill_x - zw - 14.0 * s;
+        self.band_text(&zoom, Face::Ui, size, MUTED, zoom_x, band, zw + 1.0);
 
         // Breadcrumb: muted folders, the selected entry bright, oldest folders dropped first.
-        let path = ui::display_path(&app.cwd);
+        let path = ui::display_path(&app.location());
         let mut parts: Vec<String> = if let Some(rest) = path.strip_prefix('~') {
             std::iter::once("~".to_string()).chain(rest.split('/').filter(|p| !p.is_empty()).map(String::from)).collect()
         } else {
             std::iter::once("/".to_string()).chain(path.split('/').filter(|p| !p.is_empty()).map(String::from)).collect()
         };
         let current = app.current().map(|e| e.name.clone());
+        let size = self.ui;
         let sep = "  ›  ";
-        let sep_w = self.measure(sep, Face::Ui, self.ui);
-        let max = pill_x - 20.0 * s;
+        let sep_w = self.measure(sep, Face::Ui, size);
+        let max = zoom_x - 20.0 * s;
         let mut dropped = false;
         loop {
-            let mut w: f32 = parts.iter().map(|p| self.measure(p, Face::Ui, self.ui)).sum::<f32>() + sep_w * parts.len() as f32;
+            let mut w: f32 = parts.iter().map(|p| self.measure(p, Face::Ui, size)).sum::<f32>() + sep_w * parts.len() as f32;
             if let Some(c) = &current {
-                w += self.measure(c, Face::Bold, self.ui);
+                w += self.measure(c, Face::Bold, size);
             }
             if dropped {
-                w += self.measure("…", Face::Ui, self.ui) + sep_w;
+                w += self.measure("…", Face::Ui, size) + sep_w;
             }
             if w <= max || parts.len() <= 1 {
                 break;
@@ -643,64 +677,93 @@ impl Renderer {
             parts.remove(0);
             dropped = true;
         }
-        let mut x = 12.0 * s;
+        let mut x = 14.0 * s;
         if dropped {
-            x += self.row_text("…", Face::Ui, self.ui, MUTED, x, 0, max);
-            x += self.row_text(sep, Face::Ui, self.ui, BORDER, x, 0, max);
+            x += self.band_text("…", Face::Ui, size, MUTED, x, band, max);
+            x += self.band_text(sep, Face::Ui, size, BORDER, x, band, max);
         }
         for p in &parts {
-            x += self.row_text(p, Face::Ui, self.ui, MUTED, x, 0, max - x);
-            x += self.row_text(sep, Face::Ui, self.ui, mix(MUTED, BG, 0.4), x, 0, max - x);
+            x += self.band_text(p, Face::Ui, size, MUTED, x, band, max - x);
+            x += self.band_text(sep, Face::Ui, size, mix(MUTED, BG, 0.4), x, band, max - x);
         }
         if let Some(c) = current {
-            self.row_text(&c, Face::Bold, self.ui, BRIGHT, x, 0, max - x);
+            self.band_text(&c, Face::Bold, size, BRIGHT, x, band, max - x);
         }
     }
 
-    /// A rounded card over the cell rect `r`, with a title row and an optional footer in
-    /// its bottom row. Returns the content x range.
-    fn card(&mut self, r: Rect, title: &str, footer: &str, active: bool) -> (f32, f32) {
+    /// A rounded card over the cell rect `r`: a title band, content, and a footer band.
+    fn card(&mut self, r: Rect, title: &str, footer: &str, active: bool) -> CardBox {
         let s = self.s;
         let m = 3.0 * s;
         let (x, y) = (self.x(r.x) + m, self.y(r.y) + m);
         let (w, h) = (r.width as f32 * self.cw as f32 - 2.0 * m, r.height as f32 * self.ch as f32 - 2.0 * m);
-        let rad = 10.0 * s;
+        let rad = 12.0 * s;
         self.fill_rr(x, y, w, h, rad, CARD, 255);
         if active {
             self.stroke_rr(x, y, w, h, rad, ACCENT, 150, 1.3 * s);
         } else {
             self.stroke_rr(x, y, w, h, rad, BORDER, 255, 1.0 * s);
         }
+        let title_h = self.row_h * 1.1;
+        let footer_h = self.row_h * 0.95;
         let title_c = if active { BRIGHT } else { MUTED };
-        self.row_text(title, Face::Bold, self.small, title_c, x + 12.0 * s, r.y, w - 24.0 * s);
-        self.fill_rect(x + 1.0, self.y(r.y + 1) - 1.0, w - 2.0, 1.0, BORDER, 160);
-        if !footer.is_empty() && r.height > 2 {
-            self.row_text_right(footer, Face::Ui, self.small, MUTED, x + w - 12.0 * s, r.y + r.height - 1);
+        self.band_text(title, Face::Bold, self.small, title_c, x + 14.0 * s, (y, title_h), w - 28.0 * s);
+        self.fill_rect(x + 1.0, y + title_h, w - 2.0, 1.0, BORDER, 160);
+        if !footer.is_empty() {
+            self.band_text_right(footer, Face::Ui, self.small, MUTED, x + w - 14.0 * s, (y + h - footer_h, footer_h));
         }
-        (x, x + w)
+        CardBox { x0: x, x1: x + w, top: y + title_h + 3.0 * s, bottom: y + h - footer_h }
+    }
+
+    /// Rows that fit in a card, and the first one shown so `sel` stays visible.
+    fn window(&self, b: &CardBox, prev: usize, sel: Option<usize>, len: usize) -> (usize, usize) {
+        let rows = ((b.bottom - b.top) / self.row_h).floor().max(0.0) as usize;
+        let mut off = prev.min(len.saturating_sub(rows));
+        if let Some(sel) = sel {
+            if sel < off {
+                off = sel;
+            } else if rows > 0 && sel >= off + rows {
+                off = sel + 1 - rows;
+            }
+        }
+        (rows, off)
+    }
+
+    fn pixel_list(&self, b: &CardBox, rows: usize, offset: usize) -> PixelList {
+        PixelList { top: b.top, row_h: self.row_h, rows, offset, cell_h: self.ch as f32 }
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn entry_row(&mut self, e: &Entry, x0: f32, x1: f32, row: u16, selected: bool, active: bool, marked: bool, show_size: bool) {
+    fn entry_row(&mut self, e: &Entry, x0: f32, x1: f32, top: f32, selected: bool, active: bool, marked: bool, show_size: bool, tree: Option<TreeInfo>) {
         let s = self.s;
-        let ch = self.ch as f32;
-        let top = self.y(row);
+        let h = self.row_h;
+        let band = (top, h);
         if selected {
-            self.fill_rr(x0 + 5.0 * s, top + 1.0 * s, x1 - x0 - 10.0 * s, ch - 2.0 * s, 6.0 * s, if active { SEL } else { SEL_DIM }, 255);
+            self.fill_rr(x0 + 6.0 * s, top + 1.0 * s, x1 - x0 - 12.0 * s, h - 2.0 * s, 7.0 * s, if active { SEL } else { SEL_DIM }, 255);
+        } else if marked {
+            self.fill_rr(x0 + 6.0 * s, top + 1.0 * s, x1 - x0 - 12.0 * s, h - 2.0 * s, 7.0 * s, MARK, 34);
         }
+        let isz = (h * 0.72).round();
+        let mut ix = x0 + 14.0 * s;
+        if let Some(t) = tree {
+            ix = self.tree_guides(e, t, ix, top);
+        }
+        self.icon(e, ix, top + (h - isz) / 2.0, isz);
+        let nx = ix + isz + 9.0 * s;
+        let mut right = x1 - 14.0 * s;
         if marked {
-            self.fill_rr(x0 + 2.0 * s, top + 4.0 * s, 3.0 * s, ch - 8.0 * s, 1.5 * s, MARK, 255);
+            // A check badge on the right marks the row; no bar at the left edge.
+            let r = h * 0.2;
+            let cx = right - r;
+            self.fill_rr(cx - r, top + h / 2.0 - r, 2.0 * r, 2.0 * r, r, MARK, 255);
+            self.check(cx, top + h / 2.0, r * 0.62);
+            right -= 2.0 * r + 10.0 * s;
         }
-        let isz = (ch * 0.62).round();
-        let ix = x0 + 12.0 * s;
-        self.icon(e, ix, top + (ch - isz) / 2.0, isz);
-        let nx = ix + isz + 8.0 * s;
-        let mut right = x1 - 12.0 * s;
         if show_size && !e.is_dir {
             let size = xfs::human_size(e.size);
             let c = if selected && active { TEXT } else { MUTED };
-            let w = self.row_text_right(&size, Face::Ui, self.small, c, right, row);
-            right -= w + 10.0 * s;
+            let w = self.band_text_right(&size, Face::Ui, self.small, c, right, band);
+            right -= w + 12.0 * s;
         }
         let color = if marked {
             MARK
@@ -714,50 +777,106 @@ impl Renderer {
             TEXT
         };
         let face = if e.is_dir { Face::Bold } else { Face::Ui };
-        self.row_text(&e.name, face, self.ui, color, nx, row, right - nx);
+        self.band_text(&e.name, face, self.ui, color, nx, band, right - nx);
     }
 
-    fn parent_card(&mut self, app: &App) {
+    /// Tree guide lines, the elbow to this row, and a disclosure triangle for folders.
+    /// Returns where the icon goes.
+    fn tree_guides(&mut self, e: &Entry, t: TreeInfo, x: f32, top: f32) -> f32 {
+        let s = self.s;
+        let h = self.row_h;
+        let u = (h * 0.85).round();
+        let mid = top + h / 2.0;
+        let line = mix(BORDER, MUTED, 0.35);
+        let center = |level: u16| x + level as f32 * u + u / 2.0;
+        for level in 0..t.depth.saturating_sub(1) {
+            if t.rails & (1 << (level + 1)) != 0 {
+                self.fill_rect(center(level).round(), top, 1.2 * s, h, line, 255);
+            }
+        }
+        if t.depth > 0 {
+            let c = center(t.depth - 1).round();
+            let bottom = if t.last { mid } else { top + h };
+            self.fill_rect(c, top, 1.2 * s, bottom - top, line, 255);
+            self.fill_rect(c, mid, x + t.depth as f32 * u + u * 0.3 - c, 1.2 * s, line, 255);
+        }
+        let slot = x + t.depth as f32 * u;
+        if e.is_dir {
+            let r = h * 0.16;
+            let (cx, cy) = (slot + u / 2.0, mid);
+            let mut pb = PathBuilder::new();
+            if t.expanded {
+                pb.move_to(cx - r, cy - r * 0.55);
+                pb.line_to(cx + r, cy - r * 0.55);
+                pb.line_to(cx, cy + r * 0.75);
+            } else {
+                pb.move_to(cx - r * 0.55, cy - r);
+                pb.line_to(cx - r * 0.55, cy + r);
+                pb.line_to(cx + r * 0.75, cy);
+            }
+            pb.close();
+            if let Some(path) = pb.finish() {
+                self.pix.fill_path(&path, &paint(MUTED, 255), FillRule::Winding, Transform::identity(), None);
+            }
+        }
+        slot + u
+    }
+
+    /// A check mark centered on `cx`, `cy` with arm length about `r`.
+    fn check(&mut self, cx: f32, cy: f32, r: f32) {
+        let mut pb = PathBuilder::new();
+        pb.move_to(cx - r, cy);
+        pb.line_to(cx - 0.3 * r, cy + 0.7 * r);
+        pb.line_to(cx + r, cy - 0.65 * r);
+        if let Some(path) = pb.finish() {
+            let stroke = Stroke { width: 0.38 * r, line_cap: tiny_skia::LineCap::Round, line_join: tiny_skia::LineJoin::Round, ..Stroke::default() };
+            self.pix.stroke_path(&path, &paint(BG, 255), &stroke, Transform::identity(), None);
+        }
+    }
+
+    fn parent_card(&mut self, app: &App) -> PixelList {
         let r = app.areas.parent;
         if r.width < 3 || r.height < 3 {
-            return;
+            return PixelList::default();
         }
         let title = app.cwd.parent().and_then(|p| p.file_name()).map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| "/".into());
-        let (x0, x1) = self.card(r, &title, "", false);
-        let offset = app.parent_state.offset();
-        for i in 0..r.height.saturating_sub(2) {
-            let Some(e) = app.parent.get(offset + i as usize) else { break };
-            let selected = app.parent_state.selected() == Some(offset + i as usize);
-            self.entry_row(e, x0, x1, r.y + 1 + i, selected, false, false, false);
+        let b = self.card(r, &title, "", false);
+        let sel = app.parent_state.selected();
+        let prev = app.hifi_parent.map_or(0, |g| g.offset);
+        let (rows, off) = self.window(&b, prev, sel, app.parent.len());
+        for (i, e) in app.parent.iter().enumerate().skip(off).take(rows) {
+            let top = b.top + (i - off) as f32 * self.row_h;
+            self.entry_row(e, b.x0, b.x1, top, sel == Some(i), false, false, false, None);
         }
+        self.pixel_list(&b, rows, off)
     }
 
-    fn current_card(&mut self, app: &App) {
+    fn current_card(&mut self, app: &App) -> PixelList {
         let r = app.areas.current;
-        if r.width < 3 || r.height < 3 {
-            return;
-        }
         let name = app.cwd.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| "/".into());
         let title = if app.filter.is_empty() { name } else { format!("{name}   filter: {}", app.filter) };
         let footer = if app.len() == 0 { "empty".to_string() } else { format!("{} of {}", app.selected() + 1, app.len()) };
-        let (x0, x1) = self.card(r, &title, &footer, true);
-        let offset = app.list_state.offset();
+        let b = self.card(r, &title, &footer, true);
         let selected = app.selected();
-        for (i, e) in app.entries().skip(offset).take(r.height.saturating_sub(2) as usize).enumerate() {
-            let idx = offset + i;
-            self.entry_row(e, x0, x1, r.y + 1 + i as u16, idx == selected, true, app.marks.contains(&e.path), true);
+        let prev = app.hifi_list.map_or(0, |g| g.offset);
+        let (rows, off) = self.window(&b, prev, (app.len() > 0).then_some(selected), app.len());
+        for (i, e) in app.entries().enumerate().skip(off).take(rows) {
+            let top = b.top + (i - off) as f32 * self.row_h;
+            self.entry_row(e, b.x0, b.x1, top, i == selected, true, app.marks.contains(&e.path), true, app.tree_info(i));
         }
         if app.len() == 0 {
             let msg = if app.filter.is_empty() { "Empty folder" } else { "No matches" };
-            let w = self.measure(msg, Face::Ui, self.ui);
-            self.row_text(msg, Face::Ui, self.ui, MUTED, (x0 + x1 - w) / 2.0, r.y + r.height / 2, w + 1.0);
+            let mid = (b.top + b.bottom) / 2.0 - self.row_h / 2.0;
+            self.band_text_center(msg, Face::Ui, self.ui, MUTED, b.x0, b.x1, (mid, self.row_h));
         }
+        self.pixel_list(&b, rows, off)
     }
 
-    fn preview_card(&mut self, app: &App) {
+    /// Draws the preview card and returns the cell rect an image may fill.
+    fn preview_card(&mut self, app: &App) -> Rect {
         let inner = app.areas.preview;
         if inner.width < 1 || inner.height < 1 {
-            return;
+            return inner;
         }
         let outer = Rect::new(inner.x - 1, inner.y - 1, inner.width + 2, inner.height + 2);
         let current = app.current();
@@ -768,99 +887,99 @@ impl Renderer {
             Some(Content::Dir(entries)) => format!("{} items", entries.len()),
             _ => String::new(),
         };
-        let (x0, x1) = self.card(outer, &title, &footer, false);
-        let Some(content) = content else { return };
+        let b = self.card(outer, &title, &footer, false);
+        // Whole cells inside the content band, for the image placement.
+        let (cw, ch) = (self.cw as f32, self.ch as f32);
+        let left = ((b.x0 + 8.0 * self.s) / cw).ceil() as u16;
+        let right = ((b.x1 - 8.0 * self.s) / cw).floor() as u16;
+        let top = (b.top / ch).ceil() as u16;
+        let bottom = (b.bottom / ch).floor() as u16;
+        let image_area = Rect::new(left, top, right.saturating_sub(left).max(1), bottom.saturating_sub(top).max(1));
+
+        let Some(content) = content else { return image_area };
+        let s = self.s;
         match &*content {
             Content::Dir(entries) => {
-                for (i, e) in entries.iter().take(inner.height as usize).enumerate() {
-                    self.entry_row(e, x0, x1, inner.y + i as u16, false, false, false, true);
+                let rows = ((b.bottom - b.top) / self.row_h).floor().max(0.0) as usize;
+                for (i, e) in entries.iter().take(rows).enumerate() {
+                    self.entry_row(e, b.x0, b.x1, b.top + i as f32 * self.row_h, false, false, false, true, None);
                 }
                 if entries.is_empty() {
-                    let w = self.measure("Empty folder", Face::Ui, self.ui);
-                    self.row_text("Empty folder", Face::Ui, self.ui, MUTED, (x0 + x1 - w) / 2.0, inner.y + inner.height / 2, w + 1.0);
+                    let mid = (b.top + b.bottom) / 2.0 - self.row_h / 2.0;
+                    self.band_text_center("Empty folder", Face::Ui, self.ui, MUTED, b.x0, b.x1, (mid, self.row_h));
                 }
             }
             Content::Text { lines, .. } => {
-                // Pixels are not bound to cells: code gets a real line height, so far more
-                // of the file fits than one line per cell row.
-                let s = self.s;
                 let size = self.mono;
-                let lh = (size * 1.5).round();
-                let (asc, desc) = self.glyphs.metrics(Face::Mono, size);
-                let top = self.y(inner.y) + 2.0 * s;
-                let bottom = self.y(inner.y + inner.height);
+                let lh = (size * 1.42).round();
                 if lines.is_empty() {
-                    let w = self.measure("Empty file", Face::Ui, self.ui);
-                    self.row_text("Empty file", Face::Ui, self.ui, MUTED, (x0 + x1 - w) / 2.0, inner.y + inner.height / 2, w + 1.0);
+                    let mid = (b.top + b.bottom) / 2.0 - self.row_h / 2.0;
+                    self.band_text_center("Empty file", Face::Ui, self.ui, MUTED, b.x0, b.x1, (mid, self.row_h));
                 }
                 let gutter = lines.first().and_then(|l| l.spans.first()).map_or(0.0, |sp| self.measure(&sp.content, Face::Mono, size));
+                let code_x = b.x0 + 12.0 * s + gutter + 10.0 * s;
                 for (i, line) in lines.iter().skip(app.preview_scroll as usize).enumerate() {
-                    let line_top = top + i as f32 * lh;
-                    if line_top + lh > bottom {
+                    let line_top = b.top + i as f32 * lh;
+                    if line_top + lh > b.bottom {
                         break;
                     }
-                    let b = (line_top + (lh - (asc - desc)) / 2.0 + asc).round();
-                    let mut x = x0 + 10.0 * s;
-                    let end = x1 - 10.0 * s;
+                    let base = self.baseline(line_top, lh, Face::Mono, size);
+                    let end = b.x1 - 12.0 * s;
+                    let mut x = b.x0 + 12.0 * s;
                     for (n, span) in line.spans.iter().enumerate() {
                         if x >= end {
                             break;
                         }
                         let c = if n == 0 { mix(MUTED, CARD, 0.35) } else { rgb(span.style.fg, TEXT) };
-                        x += self.text(&span.content, Face::Mono, size, c, x, b, end - x, false);
+                        x += self.text(&span.content, Face::Mono, size, c, x, base, end - x, false);
                         if n == 0 {
-                            x = x0 + 10.0 * s + gutter + 8.0 * s;
+                            x = code_x;
                             self.fill_rect(x - 5.0 * s, line_top, 1.0, lh, BORDER, 140);
                         }
                     }
                 }
             }
             Content::Info(lines) => {
-                let mid = (x0 + x1) / 2.0;
-                let mut row = inner.y + inner.height / 2;
+                let rh = self.row_h;
+                let mut y = (b.top + b.bottom) / 2.0 - rh;
                 if let Some(e) = current.filter(|e| !e.is_dir) {
-                    let isz = (self.ch as f32 * 4.0).min((x1 - x0) * 0.4);
-                    let rows_up = (isz / self.ch as f32).ceil() as u16 + 1;
-                    let top_row = row.saturating_sub(rows_up).max(inner.y);
-                    self.icon(e, mid - isz / 2.0, self.y(top_row), isz);
+                    let isz = (rh * 3.2).min((b.x1 - b.x0) * 0.4).min((b.bottom - b.top) * 0.35);
+                    self.icon(e, (b.x0 + b.x1 - isz) / 2.0, y - isz - rh * 0.4, isz);
                     let name = e.name.clone();
-                    let w = self.measure(&name, Face::Bold, self.ui).min(x1 - x0 - 20.0 * self.s);
-                    self.row_text(&name, Face::Bold, self.ui, BRIGHT, mid - w / 2.0, row, w + 1.0);
-                    row += 1;
+                    self.band_text_center(&name, Face::Bold, self.ui, BRIGHT, b.x0, b.x1, (y, rh));
+                    y += rh * 1.1;
                 }
                 for line in lines {
                     let text: String = line.spans.iter().map(|s| s.content.as_ref()).collect::<String>().trim().to_string();
-                    if text.is_empty() || row >= inner.y + inner.height {
+                    if text.is_empty() || y + rh > b.bottom {
                         continue;
                     }
                     let c = rgb(line.spans.first().and_then(|s| s.style.fg).or(line.style.fg), MUTED);
-                    let c = if c == (128, 128, 128) { MUTED } else { c };
-                    let w = self.measure(&text, Face::Ui, self.small).min(x1 - x0 - 20.0 * self.s);
-                    self.row_text(&text, Face::Ui, self.small, c, mid - w / 2.0, row, w + 1.0);
-                    row += 1;
+                    self.band_text_center(&text, Face::Ui, self.small, c, b.x0, b.x1, (y, rh));
+                    y += rh;
                 }
             }
             Content::Image { .. } => {}
         }
+        image_area
     }
 
-    fn status(&mut self, app: &App) {
+    fn status(&mut self, app: &App, band: (f32, f32)) {
         let s = self.s;
-        let row = self.rows.saturating_sub(1);
         let width = self.x(self.cols);
         if let Some(prompt) = &app.prompt {
             let label = prompt.label();
             let lw = self.measure(&label, Face::Bold, self.small);
-            let h = self.ch as f32 - 4.0 * s;
-            let top = self.y(row) + 2.0 * s;
-            self.fill_rr(8.0 * s, top, lw + 18.0 * s, h, h / 2.0, MARK, 255);
-            self.row_text(&label, Face::Bold, self.small, BG, 17.0 * s, row, lw + 1.0);
-            let bx = lw + 34.0 * s;
+            let h = (self.row_h * 0.95).min(band.1 - 4.0 * s);
+            let top = band.0 + (band.1 - h) / 2.0;
+            self.fill_rr(10.0 * s, top, lw + 20.0 * s, h, h / 2.0, MARK, 255);
+            self.band_text(&label, Face::Bold, self.small, BG, 20.0 * s, (top, h), lw + 1.0);
+            let bx = lw + 40.0 * s;
             let bw = (width * 0.55).max(bx + 200.0 * s) - bx;
-            self.fill_rr(bx, top, bw, h, 6.0 * s, CARD, 255);
-            self.stroke_rr(bx, top, bw, h, 6.0 * s, ACCENT, 180, 1.2 * s);
-            let tw = self.row_text(&prompt.input, Face::Ui, self.ui, BRIGHT, bx + 8.0 * s, row, bw - 20.0 * s);
-            self.fill_rect(bx + 9.0 * s + tw, top + 4.0 * s, 2.0 * s, h - 8.0 * s, ACCENT, 255);
+            self.fill_rr(bx, top, bw, h, 7.0 * s, CARD, 255);
+            self.stroke_rr(bx, top, bw, h, 7.0 * s, ACCENT, 180, 1.2 * s);
+            let tw = self.band_text(&prompt.input, Face::Ui, self.ui, BRIGHT, bx + 10.0 * s, (top, h), bw - 24.0 * s);
+            self.fill_rect(bx + 11.0 * s + tw, top + 5.0 * s, 2.0 * s, h - 10.0 * s, ACCENT, 255);
             return;
         }
 
@@ -878,28 +997,28 @@ impl Renderer {
         }
         items.push((format!("sort {}", app.sort.label()), MUTED));
         items.push(("? help".into(), ACCENT));
-        let mut right = width - 12.0 * s;
+        let mut right = width - 14.0 * s;
         for (text, c) in items.iter().rev() {
-            let w = self.row_text_right(text, Face::Ui, self.small, *c, right, row);
-            right -= w + 18.0 * s;
+            let w = self.band_text_right(text, Face::Ui, self.small, *c, right, band);
+            right -= w + 20.0 * s;
         }
 
-        let mut x = 12.0 * s;
+        let mut x = 14.0 * s;
         let max = right - 10.0 * s;
         if let Some(msg) = &app.msg {
-            self.row_text(&msg.text, Face::Ui, self.small, if msg.error { RED } else { EXEC }, x, row, max - x);
+            self.band_text(&msg.text, Face::Ui, self.small, if msg.error { RED } else { EXEC }, x, band, max - x);
         } else if let Some(e) = app.current() {
-            x += self.row_text(&xfs::perm_string(e), Face::Mono, self.small, MUTED, x, row, max - x) + 14.0 * s;
+            x += self.band_text(&xfs::perm_string(e), Face::Mono, self.small, MUTED, x, band, max - x) + 16.0 * s;
             if !e.is_dir {
-                x += self.row_text(&xfs::human_size(e.size), Face::Ui, self.small, TEXT, x, row, max - x) + 14.0 * s;
+                x += self.band_text(&xfs::human_size(e.size), Face::Ui, self.small, TEXT, x, band, max - x) + 16.0 * s;
             }
             if let Some(t) = e.modified {
-                x += self.row_text(&xfs::format_time(t), Face::Ui, self.small, MUTED, x, row, max - x) + 14.0 * s;
+                x += self.band_text(&xfs::format_time(t), Face::Ui, self.small, MUTED, x, band, max - x) + 16.0 * s;
             }
             if e.is_link
                 && let Ok(target) = std::fs::read_link(&e.path)
             {
-                self.row_text(&format!("→ {}", target.display()), Face::Ui, self.small, LINK, x, row, max - x);
+                self.band_text(&format!("→ {}", target.display()), Face::Ui, self.small, LINK, x, band, max - x);
             }
         }
     }

@@ -8,7 +8,7 @@ use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, BorderType, Clear, List, ListItem, Paragraph, Wrap};
 use unicode_width::UnicodeWidthStr;
 
-use crate::app::{App, ClipOp};
+use crate::app::{App, ClipOp, TreeInfo, ViewMode};
 use crate::fs::{self as xfs, Entry};
 use crate::graphics::{self, GfxMode};
 use crate::preview::{Content, ImageData};
@@ -23,9 +23,20 @@ const MARK: Color = Color::Rgb(224, 175, 104);
 const SELECT_BG: Color = Color::Rgb(41, 46, 66);
 
 pub fn draw(f: &mut Frame, app: &mut App) {
-    let [header, body, status] = Layout::vertical([Constraint::Length(1), Constraint::Fill(1), Constraint::Length(1)]).areas(f.area());
-    let [parent, current, preview] =
-        Layout::horizontal([Constraint::Percentage(18), Constraint::Percentage(32), Constraint::Percentage(50)]).areas(body);
+    let hifi = app.gfx == GfxMode::Kitty && app.hifi.is_some();
+    // KITTY mode draws the bars at the zoomed text size, so they take more cells.
+    app.bar = if hifi { (app.zoom * 1.15).ceil().max(1.0) as u16 } else { 1 };
+    let bar = app.bar;
+    let [header, body, status] = Layout::vertical([Constraint::Length(bar), Constraint::Fill(1), Constraint::Length(bar)]).areas(f.area());
+    let columns = match app.view_mode {
+        ViewMode::Columns => [Constraint::Percentage(18), Constraint::Percentage(32), Constraint::Percentage(50)],
+        ViewMode::Tree => [Constraint::Length(0), Constraint::Percentage(45), Constraint::Percentage(55)],
+    };
+    let [parent, current, preview] = Layout::horizontal(columns).areas(body);
+    if !hifi {
+        app.hifi_list = None;
+        app.hifi_parent = None;
+    }
 
     draw_header(f, app, header);
     draw_parent(f, app, parent);
@@ -95,7 +106,7 @@ fn draw_header(f: &mut Frame, app: &App, area: Rect) {
         GfxMode::Tui => Style::new().fg(Color::Black).bg(EXEC),
     };
     let badge = format!(" {} ", app.gfx.label());
-    let mut path = display_path(&app.cwd);
+    let mut path = display_path(&app.location());
     if let Some(e) = app.current() {
         if !path.ends_with('/') {
             path.push('/');
@@ -156,11 +167,30 @@ fn truncate(s: &str, width: usize) -> String {
 }
 
 /// One list row: mark, name (with / for folders, @ for links), size on the right.
-fn entry_line(e: &Entry, width: usize, marked: bool, with_size: bool) -> Line<'static> {
-    let mark = if marked { Span::styled("▌", Style::new().fg(MARK)) } else { Span::raw(" ") };
+/// Tree guide lines and the open or closed marker for a tree row.
+fn tree_prefix(e: &Entry, t: TreeInfo) -> String {
+    let mut s = String::new();
+    for level in 0..t.depth.saturating_sub(1) {
+        s.push_str(if t.rails & (1 << (level + 1)) != 0 { "│ " } else { "  " });
+    }
+    if t.depth > 0 {
+        s.push_str(if t.last { "└─" } else { "├─" });
+    }
+    s.push_str(match (e.is_dir, t.expanded) {
+        (true, true) => "▾ ",
+        (true, false) => "▸ ",
+        _ if t.depth > 0 => " ",
+        _ => "  ",
+    });
+    s
+}
+
+fn entry_line(e: &Entry, width: usize, marked: bool, with_size: bool, tree: Option<TreeInfo>) -> Line<'static> {
+    let mark = if marked { Span::styled("✓", Style::new().fg(MARK)) } else { Span::raw(" ") };
+    let prefix = tree.map(|t| tree_prefix(e, t)).unwrap_or_default();
     let suffix = if e.is_dir { "/" } else if e.is_link { "@" } else { "" };
     let size = if with_size && !e.is_dir { xfs::human_size(e.size) } else { String::new() };
-    let name_width = width.saturating_sub(1 + size.width() + usize::from(!size.is_empty()));
+    let name_width = width.saturating_sub(1 + prefix.width() + size.width() + usize::from(!size.is_empty()));
     let name = truncate(&format!("{}{suffix}", e.name), name_width);
     let pad = name_width.saturating_sub(name.width());
     let mut style = entry_style(e);
@@ -169,6 +199,7 @@ fn entry_line(e: &Entry, width: usize, marked: bool, with_size: bool) -> Line<'s
     }
     Line::from(vec![
         mark,
+        Span::styled(prefix, Style::new().fg(MUTED)),
         Span::styled(name, style),
         Span::raw(" ".repeat(pad + usize::from(!size.is_empty()))),
         Span::styled(size, Style::new().fg(MUTED)),
@@ -176,10 +207,13 @@ fn entry_line(e: &Entry, width: usize, marked: bool, with_size: bool) -> Line<'s
 }
 
 fn draw_parent(f: &mut Frame, app: &mut App, area: Rect) {
+    if area.width == 0 {
+        return;
+    }
     let title = app.cwd.parent().and_then(|p| p.file_name()).map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| "/".into());
     let block = card(title, false);
     let width = block.inner(area).width as usize;
-    let items: Vec<ListItem> = app.parent.iter().map(|e| ListItem::new(entry_line(e, width, false, false))).collect();
+    let items: Vec<ListItem> = app.parent.iter().map(|e| ListItem::new(entry_line(e, width, false, false, None))).collect();
     let list = List::new(items).block(block).highlight_style(Style::new().bg(SELECT_BG));
     f.render_stateful_widget(list, area, &mut app.parent_state);
 }
@@ -190,7 +224,8 @@ fn draw_current(f: &mut Frame, app: &mut App, area: Rect) {
     let count = if app.len() == 0 { "empty".to_string() } else { format!("{}/{}", app.selected() + 1, app.len()) };
     let block = card(title, true).title_bottom(Line::from(Span::styled(format!(" {count} "), Style::new().fg(MUTED))).right_aligned());
     let width = block.inner(area).width as usize;
-    let items: Vec<ListItem> = app.entries().map(|e| ListItem::new(entry_line(e, width, app.marks.contains(&e.path), true))).collect();
+    let items: Vec<ListItem> =
+        app.entries().enumerate().map(|(i, e)| ListItem::new(entry_line(e, width, app.marks.contains(&e.path), true, app.tree_info(i)))).collect();
     let list = List::new(items).block(block).highlight_style(Style::new().bg(SELECT_BG).add_modifier(Modifier::BOLD));
     f.render_stateful_widget(list, area, &mut app.list_state);
 }
@@ -219,7 +254,7 @@ fn draw_preview(f: &mut Frame, app: &mut App, area: Rect) {
     match &*content {
         Content::Dir(entries) => {
             let width = inner.width as usize;
-            let lines: Vec<Line> = entries.iter().take(inner.height as usize).map(|e| entry_line(e, width, false, true)).collect();
+            let lines: Vec<Line> = entries.iter().take(inner.height as usize).map(|e| entry_line(e, width, false, true, None)).collect();
             if lines.is_empty() {
                 f.render_widget(Paragraph::new(Line::styled(" empty folder", Style::new().fg(MUTED))), inner);
             } else {
@@ -335,10 +370,10 @@ fn draw_status(f: &mut Frame, app: &App, area: Rect) {
     f.render_widget(Paragraph::new(Line::from(right)).alignment(Alignment::Right), area);
 }
 
-pub const HELP: [(&str, &str); 22] = [
+pub const HELP: [(&str, &str); 24] = [
     ("j k ↑ ↓", "move"),
-    ("h ← ⌫", "parent folder"),
-    ("l →", "enter folder"),
+    ("h ← ⌫", "parent folder, or close in tree"),
+    ("l →", "enter folder, or open in tree"),
     ("Enter", "open: folder, editor, or app"),
     ("g G", "top, bottom"),
     ("^d ^u", "half page down, up"),
@@ -356,6 +391,8 @@ pub const HELP: [(&str, &str); 22] = [
     ("s", "sort: name, size, modified"),
     ("~", "home"),
     ("m", "switch KITTY and TUI mode"),
+    ("t", "tree or columns view"),
+    ("+ - 0", "zoom in, out, reset"),
     ("R", "reload"),
     ("q", "quit"),
 ];

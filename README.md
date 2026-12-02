@@ -12,6 +12,13 @@ A three-column file explorer for the terminal, written in Rust.
  -rw-r--r--  19.8 K  2026-12-02 06:30                      sort name  ? help
 ```
 
+## Two views
+
+| View | Layout |
+|---|---|
+| columns (default) | parent, current folder and preview side by side, like the macOS column view |
+| tree (`t`) | one expandable tree beside the preview; `l` opens a folder in place, `h` closes it |
+
 ## Two display modes
 
 | Mode | What it draws | Needs |
@@ -50,8 +57,8 @@ t() { local f; f=$(mktemp); tfx --choosedir "$f" "$@"; cd "$(cat "$f")"; rm -f "
 | Key | Action |
 |---|---|
 | `j` `k` `↑` `↓` | move |
-| `h` `←` `⌫` | parent folder |
-| `l` `→` | enter folder |
+| `h` `←` `⌫` | parent folder; in the tree, close a folder or go to its parent |
+| `l` `→` | enter folder; in the tree, open a folder |
 | `Enter` | open: folder, `$EDITOR` for text, system app otherwise |
 | `g` `G` | top, bottom |
 | `Ctrl-d` `Ctrl-u` | half page down, up |
@@ -69,6 +76,8 @@ t() { local f; f=$(mktemp); tfx --choosedir "$f" "$@"; cd "$(cat "$f")"; rm -f "
 | `s` | sort by name, size, modified |
 | `~` | home |
 | `m` | switch `KITTY` and `TUI` |
+| `t` | switch the columns view and the tree view |
+| `+` `-` `0` | zoom in, out, reset (`KITTY` mode) |
 | `R` | reload |
 | `?` | help |
 | `q` | quit |
@@ -83,4 +92,5 @@ the parent column goes up.
 | `TFX_KITTY_TRANSFER=file` | upload images through temporary files instead of the pty (local terminals only) |
 | `TFX_CELL_SIZE=WxH` | cell size in pixels, for terminals that report none or a wrong one |
 | `TFX_FONT`, `TFX_MONO_FONT` | font files for `KITTY` mode |
+| `TFX_ZOOM=1.5` | starting zoom in `KITTY` mode, 0.8 to 2.5 (default 1.25) |
 | `TFX_FRAME_DUMP=file.png` | save each `KITTY` frame as a PNG |

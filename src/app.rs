@@ -1,6 +1,6 @@
 //! Explorer state and input handling.
 
-use std::collections::{BTreeSet, HashMap, VecDeque};
+use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::Arc;
@@ -62,6 +62,39 @@ pub struct Areas {
     pub preview: Rect,
 }
 
+/// The list layout KITTY mode drew, in pixels: rows are not cells there.
+#[derive(Default, Clone, Copy, Debug)]
+pub struct PixelList {
+    pub top: f32,
+    pub row_h: f32,
+    pub rows: usize,
+    pub offset: usize,
+    pub cell_h: f32,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum ViewMode {
+    /// Parent, current and preview side by side, like the macOS column view.
+    Columns,
+    /// One expandable tree beside the preview.
+    Tree,
+}
+
+/// Where a tree row sits: its depth, whether it is its parent's last child, and which
+/// ancestors still have siblings below (bit d: the ancestor at depth d is not last).
+#[derive(Clone, Copy, Debug)]
+pub struct TreeInfo {
+    pub depth: u16,
+    pub last: bool,
+    pub rails: u64,
+    pub expanded: bool,
+}
+
+pub const ZOOM_DEFAULT: f32 = 1.25;
+const ZOOM_MIN: f32 = 0.8;
+const ZOOM_MAX: f32 = 2.5;
+const TREE_DEPTH: u16 = 40;
+
 const PREVIEW_CACHE: usize = 64;
 const KITTY_IMAGES: usize = 16;
 
@@ -70,6 +103,17 @@ pub struct App {
     all: Vec<Entry>,
     /// Indices into `all` that pass the filter.
     view: Vec<usize>,
+    /// Tree view: one entry per row of `all`; empty in the columns view.
+    tree: Vec<TreeInfo>,
+    expanded: HashSet<PathBuf>,
+    pub view_mode: ViewMode,
+    /// KITTY mode text and row size, 1.0 = the terminal's own text size.
+    pub zoom: f32,
+    /// Height in cells of the path bar and the status bar.
+    pub bar: u16,
+    /// The pixel layout of the current and parent lists in KITTY mode.
+    pub hifi_list: Option<PixelList>,
+    pub hifi_parent: Option<PixelList>,
     pub list_state: ListState,
     pub parent: Vec<Entry>,
     pub parent_state: ListState,
@@ -111,13 +155,19 @@ impl App {
         let (cwd, select) = if start.is_dir() {
             (start, None)
         } else {
-            let name = start.file_name().map(|n| n.to_string_lossy().into_owned());
-            (start.parent().map(Path::to_path_buf).unwrap_or_else(|| PathBuf::from("/")), name)
+            (start.parent().map(Path::to_path_buf).unwrap_or_else(|| PathBuf::from("/")), Some(start))
         };
         let mut app = App {
             cwd,
             all: Vec::new(),
             view: Vec::new(),
+            tree: Vec::new(),
+            expanded: HashSet::new(),
+            view_mode: ViewMode::Columns,
+            zoom: std::env::var("TFX_ZOOM").ok().and_then(|v| v.parse::<f32>().ok()).unwrap_or(ZOOM_DEFAULT).clamp(ZOOM_MIN, ZOOM_MAX),
+            bar: 1,
+            hifi_list: None,
+            hifi_parent: None,
             list_state: ListState::default(),
             parent: Vec::new(),
             parent_state: ListState::default(),
@@ -171,15 +221,55 @@ impl App {
         self.view.get(self.selected()).map(|&i| &self.all[i])
     }
 
+    /// Tree view details of the row at view index `i`.
+    pub fn tree_info(&self, i: usize) -> Option<TreeInfo> {
+        self.view.get(i).and_then(|&j| self.tree.get(j)).copied()
+    }
+
+    fn current_path(&self) -> Option<PathBuf> {
+        self.current().map(|e| e.path.clone())
+    }
+
+    /// The folder the selection is in: the working directory in the columns view, the
+    /// selected row's folder in the tree view.
+    pub fn location(&self) -> PathBuf {
+        match (self.view_mode, self.current()) {
+            (ViewMode::Tree, Some(e)) => e.path.parent().map(Path::to_path_buf).unwrap_or_else(|| self.cwd.clone()),
+            _ => self.cwd.clone(),
+        }
+    }
+
+    /// Where new and pasted files go: the selected folder when it is open in the tree,
+    /// else the folder the selection is in.
+    fn target_dir(&self) -> PathBuf {
+        if self.view_mode == ViewMode::Tree
+            && let Some(e) = self.current()
+            && e.is_dir
+            && self.expanded.contains(&e.path)
+        {
+            return e.path.clone();
+        }
+        self.location()
+    }
+
     /// Reads the working directory again, keeping the selection on `select` when given,
     /// otherwise on the entry selected now.
-    fn load(&mut self, select: Option<String>) {
-        let select = select.or_else(|| self.current().map(|e| e.name.clone()));
-        match xfs::list(&self.cwd, self.hidden, self.sort) {
-            Ok(entries) => self.all = entries,
-            Err(e) => {
-                self.all.clear();
-                self.error(format!("{}: {e}", self.cwd.display()));
+    fn load(&mut self, select: Option<PathBuf>) {
+        let select = select.or_else(|| self.current_path());
+        self.all.clear();
+        self.tree.clear();
+        match self.view_mode {
+            ViewMode::Columns => match xfs::list(&self.cwd, self.hidden, self.sort) {
+                Ok(entries) => self.all = entries,
+                Err(e) => self.error(format!("{}: {e}", self.cwd.display())),
+            },
+            ViewMode::Tree => {
+                let (mut all, mut tree) = (Vec::new(), Vec::new());
+                if let Err(e) = self.build_tree(&self.cwd.clone(), 0, 0, &mut all, &mut tree) {
+                    self.error(format!("{}: {e}", self.cwd.display()));
+                }
+                self.all = all;
+                self.tree = tree;
             }
         }
         self.marks.retain(|p| p.exists());
@@ -187,10 +277,28 @@ impl App {
         self.load_parent();
     }
 
-    fn apply_filter(&mut self, select: Option<String>) {
+    fn build_tree(&self, dir: &Path, depth: u16, rails: u64, all: &mut Vec<Entry>, tree: &mut Vec<TreeInfo>) -> std::io::Result<()> {
+        let entries = xfs::list(dir, self.hidden, self.sort)?;
+        let n = entries.len();
+        for (i, e) in entries.into_iter().enumerate() {
+            let last = i + 1 == n;
+            let expanded = e.is_dir && depth < TREE_DEPTH && self.expanded.contains(&e.path);
+            let path = e.path.clone();
+            all.push(e);
+            tree.push(TreeInfo { depth, last, rails, expanded });
+            if expanded {
+                let child_rails = if last { rails } else { rails | (1 << depth) };
+                // An unreadable folder just shows no children.
+                let _ = self.build_tree(&path, depth + 1, child_rails, all, tree);
+            }
+        }
+        Ok(())
+    }
+
+    fn apply_filter(&mut self, select: Option<PathBuf>) {
         let needle = self.filter.to_lowercase();
         self.view = (0..self.all.len()).filter(|&i| needle.is_empty() || self.all[i].name.to_lowercase().contains(&needle)).collect();
-        let idx = select.and_then(|name| self.entries().position(|e| e.name == name)).unwrap_or(0);
+        let idx = select.and_then(|p| self.entries().position(|e| e.path == p)).unwrap_or(0);
         self.list_state.select(if self.view.is_empty() { None } else { Some(idx.min(self.view.len() - 1)) });
     }
 
@@ -215,7 +323,7 @@ impl App {
         }
     }
 
-    fn change_dir(&mut self, dir: PathBuf, select: Option<String>) {
+    fn change_dir(&mut self, dir: PathBuf, select: Option<PathBuf>) {
         if let Err(e) = std::fs::read_dir(&dir) {
             self.error(format!("{}: {e}", dir.display()));
             return;
@@ -223,20 +331,92 @@ impl App {
         self.remember();
         self.cwd = dir;
         self.filter.clear();
-        let select = select.or_else(|| self.remembered.get(&self.cwd).cloned());
+        let select = select.or_else(|| self.remembered.get(&self.cwd).map(|n| self.cwd.join(n)));
         self.load(select);
     }
 
     fn go_parent(&mut self) {
         if let Some(parent) = self.cwd.parent().map(Path::to_path_buf) {
-            let name = self.cwd.file_name().map(|n| n.to_string_lossy().into_owned());
-            self.change_dir(parent, name);
+            let here = self.cwd.clone();
+            self.change_dir(parent, Some(here));
+        }
+    }
+
+    // ---- tree ----------------------------------------------------------------------
+
+    fn toggle_view(&mut self) {
+        self.view_mode = match self.view_mode {
+            ViewMode::Columns => ViewMode::Tree,
+            ViewMode::Tree => ViewMode::Columns,
+        };
+        let select = self.current_path();
+        // Leaving the tree for a row deep inside it: the columns view opens its folder.
+        if self.view_mode == ViewMode::Columns
+            && let Some(dir) = select.as_ref().and_then(|p| p.parent())
+            && dir != self.cwd
+        {
+            self.cwd = dir.to_path_buf();
+        }
+        self.filter.clear();
+        self.hifi_list = None;
+        self.load(select);
+        self.info(match self.view_mode {
+            ViewMode::Columns => "columns view".into(),
+            ViewMode::Tree => "tree view: l opens a folder, h closes it".into(),
+        });
+    }
+
+    fn set_expanded(&mut self, path: &Path, open: bool) {
+        if open {
+            self.expanded.insert(path.to_path_buf());
+        } else {
+            self.expanded.remove(path);
+        }
+        self.load(Some(path.to_path_buf()));
+    }
+
+    /// l and →: open a folder, or step into an open one.
+    fn tree_right(&mut self) {
+        let Some(e) = self.current().cloned() else { return };
+        if !e.is_dir {
+            return;
+        }
+        if self.expanded.contains(&e.path) {
+            if self.tree_info(self.selected() + 1).is_some_and(|t| self.tree_info(self.selected()).is_some_and(|me| t.depth > me.depth)) {
+                self.move_by(1);
+            }
+        } else {
+            self.set_expanded(&e.path, true);
+        }
+    }
+
+    /// h and ←: close an open folder, else go to the parent row, else move the root up.
+    fn tree_left(&mut self) {
+        let Some(e) = self.current().cloned() else { return self.go_parent() };
+        if e.is_dir && self.expanded.contains(&e.path) {
+            return self.set_expanded(&e.path, false);
+        }
+        match e.path.parent() {
+            Some(parent) if parent != self.cwd => {
+                let parent = parent.to_path_buf();
+                self.apply_filter(Some(parent));
+            }
+            _ => {
+                let here = self.cwd.clone();
+                self.go_parent();
+                // The old root stays open under the new one.
+                self.expanded.insert(here.clone());
+                self.load(Some(here));
+            }
         }
     }
 
     fn open_current(&mut self) {
         let Some(e) = self.current().cloned() else { return };
-        if e.is_dir {
+        if e.is_dir && self.view_mode == ViewMode::Tree {
+            let open = !self.expanded.contains(&e.path);
+            self.set_expanded(&e.path, open);
+        } else if e.is_dir {
             self.change_dir(e.path, None);
         } else if xfs::is_image(&e) || xfs::looks_binary(&e.path) {
             self.system_open(&e.path);
@@ -268,7 +448,19 @@ impl App {
     }
 
     fn page(&self) -> isize {
-        (self.areas.current.height.saturating_sub(2) as isize / 2).max(1)
+        let rows = match self.hifi_list {
+            Some(g) if self.gfx == GfxMode::Kitty => g.rows as isize,
+            _ => self.areas.current.height.saturating_sub(2) as isize,
+        };
+        (rows / 2).max(1)
+    }
+
+    fn zoom_by(&mut self, delta: f32) {
+        if self.gfx != GfxMode::Kitty || self.hifi.is_none() {
+            return self.info("zoom works in KITTY mode (press m)".into());
+        }
+        self.zoom = if delta == 0.0 { ZOOM_DEFAULT } else { ((self.zoom + delta) * 20.0).round() / 20.0 }.clamp(ZOOM_MIN, ZOOM_MAX);
+        self.info(format!("zoom {:.0}%", self.zoom * 100.0));
     }
 
     // ---- messages ------------------------------------------------------------------
@@ -312,7 +504,7 @@ impl App {
         let mut last = None;
         for src in &items {
             let Some(name) = src.file_name().map(|n| n.to_string_lossy().into_owned()) else { continue };
-            let dst = xfs::unique_dest(&self.cwd, &name);
+            let dst = xfs::unique_dest(&self.target_dir(), &name);
             let res = match op {
                 ClipOp::Copy => xfs::copy_recursive(src, &dst),
                 ClipOp::Cut => xfs::move_path(src, &dst),
@@ -320,7 +512,7 @@ impl App {
             match res {
                 Ok(()) => {
                     done += 1;
-                    last = dst.file_name().map(|n| n.to_string_lossy().into_owned());
+                    last = Some(dst);
                 }
                 Err(e) => {
                     self.error(format!("{}: {e}", src.display()));
@@ -349,7 +541,10 @@ impl App {
                     return self.error(format!("{input} already exists"));
                 }
                 match std::fs::rename(&path, &dst) {
-                    Ok(()) => self.load(Some(input)),
+                    Ok(()) => {
+                        self.marks.remove(&path);
+                        self.load(Some(dst));
+                    }
                     Err(e) => self.error(format!("rename: {e}")),
                 }
             }
@@ -359,7 +554,8 @@ impl App {
                 }
                 let dir = input.ends_with('/');
                 let name = input.trim_end_matches('/').to_string();
-                let path = self.cwd.join(&name);
+                let base = self.target_dir();
+                let path = base.join(&name);
                 if path.exists() {
                     return self.error(format!("{name} already exists"));
                 }
@@ -368,7 +564,7 @@ impl App {
                 } else {
                     path.parent().map_or(Ok(()), std::fs::create_dir_all).and_then(|_| std::fs::File::create_new(&path).map(|_| ()))
                 };
-                let first = name.split('/').next().unwrap_or(&name).to_string();
+                let first = base.join(name.split('/').next().unwrap_or(&name));
                 match res {
                     Ok(()) => self.load(Some(first)),
                     Err(e) => self.error(format!("create: {e}")),
@@ -448,12 +644,18 @@ impl App {
             KeyCode::PageUp => self.move_by(-self.page() * 2),
             KeyCode::Char('g') | KeyCode::Home => self.move_to(0),
             KeyCode::Char('G') | KeyCode::End => self.move_to(isize::MAX),
+            KeyCode::Char('h') | KeyCode::Left if self.view_mode == ViewMode::Tree => self.tree_left(),
+            KeyCode::Char('l') | KeyCode::Right if self.view_mode == ViewMode::Tree => self.tree_right(),
             KeyCode::Char('h') | KeyCode::Left | KeyCode::Backspace => self.go_parent(),
             KeyCode::Char('l') | KeyCode::Right => {
                 if self.current().is_some_and(|e| e.is_dir) {
                     self.open_current();
                 }
             }
+            KeyCode::Char('t') => self.toggle_view(),
+            KeyCode::Char('+') | KeyCode::Char('=') => self.zoom_by(0.1),
+            KeyCode::Char('-') => self.zoom_by(-0.1),
+            KeyCode::Char('0') => self.zoom_by(0.0),
             KeyCode::Enter => self.open_current(),
             KeyCode::Char('o') => {
                 if let Some(p) = self.current().map(|e| e.path.clone()) {
@@ -486,7 +688,7 @@ impl App {
             KeyCode::Esc => {
                 if !self.filter.is_empty() {
                     self.filter.clear();
-                    self.apply_filter(self.current().map(|e| e.name.clone()));
+                    self.apply_filter(self.current_path());
                 } else {
                     self.marks.clear();
                 }
@@ -547,7 +749,7 @@ impl App {
             KeyCode::Esc => {
                 if is_filter {
                     self.filter.clear();
-                    self.apply_filter(self.current().map(|e| e.name.clone()));
+                    self.apply_filter(self.current_path());
                 }
                 return;
             }
@@ -561,7 +763,7 @@ impl App {
         }
         if is_filter {
             self.filter = prompt.input.clone();
-            self.apply_filter(self.current().map(|e| e.name.clone()));
+            self.apply_filter(self.current_path());
         }
         self.prompt = Some(prompt);
     }
@@ -576,11 +778,22 @@ impl App {
             MouseEventKind::ScrollDown if in_current => self.move_by(3),
             MouseEventKind::ScrollUp if in_current => self.move_by(-3),
             MouseEventKind::Down(MouseButton::Left) if in_current => {
-                let top = self.areas.current.y + 1;
-                if m.row < top {
-                    return;
-                }
-                let idx = self.list_state.offset() + (m.row - top) as usize;
+                let idx = match self.hifi_list {
+                    Some(g) if self.gfx == GfxMode::Kitty => {
+                        let y = (m.row as f32 + 0.5) * g.cell_h;
+                        if y < g.top || g.row_h <= 0.0 {
+                            return;
+                        }
+                        g.offset + ((y - g.top) / g.row_h) as usize
+                    }
+                    _ => {
+                        let top = self.areas.current.y + 1;
+                        if m.row < top {
+                            return;
+                        }
+                        self.list_state.offset() + (m.row - top) as usize
+                    }
+                };
                 if idx >= self.view.len() {
                     return;
                 }
@@ -593,7 +806,9 @@ impl App {
                     self.last_click = Some((Instant::now(), idx));
                 }
             }
-            MouseEventKind::Down(MouseButton::Left) if self.areas.parent.contains(pos) => self.go_parent(),
+            MouseEventKind::Down(MouseButton::Left) if self.areas.parent.contains(pos) => {
+                if self.view_mode == ViewMode::Tree { self.tree_left() } else { self.go_parent() }
+            }
             _ => {}
         }
     }

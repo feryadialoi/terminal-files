@@ -34,6 +34,7 @@ environment:
   TFX_KITTY_TRANSFER=file   send images through temporary files (local terminals only)
   TFX_CELL_SIZE=WxH         cell size in pixels, when the terminal reports a wrong one
   TFX_FONT, TFX_MONO_FONT   font files for KITTY mode
+  TFX_ZOOM=1.5              starting zoom in KITTY mode, 0.8 to 2.5 (keys + - 0)
 ";
 
 struct Args {
