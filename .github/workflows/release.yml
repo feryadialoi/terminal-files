@@ -1,4 +1,4 @@
-# Prebuilt tfx binaries, so installing needs no Rust toolchain.
+# Prebuilt terminal-files binaries (install.sh adds the short name tfx), so installing needs no Rust toolchain.
 #
 # Each target is compiled once, in release mode. On a pull request that is all, to show it
 # builds. On main the binaries become the latest GitHub release, which install.sh downloads.
@@ -77,17 +77,17 @@ jobs:
         env:
           CARGO_INCREMENTAL: "0"
           TAG: ${{ needs.version.outputs.tag }}
-        run: TFX_VERSION="${TAG#v}" cargo build --locked --release --bin tfx --target ${{ matrix.target }}
+        run: TFX_VERSION="${TAG#v}" cargo build --locked --release --bin terminal-files --target ${{ matrix.target }}
       - name: Package
         run: |
           dir=target/${{ matrix.target }}/release
-          tar -czf tfx-${{ matrix.target }}.tar.gz -C "$dir" tfx
+          tar -czf terminal-files-${{ matrix.target }}.tar.gz -C "$dir" terminal-files
           if command -v sha256sum >/dev/null; then sum=sha256sum; else sum="shasum -a 256"; fi
-          $sum tfx-${{ matrix.target }}.tar.gz > tfx-${{ matrix.target }}.tar.gz.sha256
+          $sum terminal-files-${{ matrix.target }}.tar.gz > terminal-files-${{ matrix.target }}.tar.gz.sha256
       - uses: actions/upload-artifact@v4
         with:
-          name: tfx-${{ matrix.target }}
-          path: tfx-${{ matrix.target }}.tar.gz*
+          name: terminal-files-${{ matrix.target }}
+          path: terminal-files-${{ matrix.target }}.tar.gz*
           retention-days: 7
 
   release:

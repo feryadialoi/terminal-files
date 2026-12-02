@@ -1,4 +1,4 @@
-# tfx: terminal file explorer
+# terminal-files: terminal file explorer
 
 A three-column file explorer for the terminal, written in Rust.
 
@@ -41,14 +41,16 @@ curl -fsSL https://raw.githubusercontent.com/feryadialoi/terminal-files/main/ins
 ```
 
 This downloads the latest prebuilt binary for macOS (Apple silicon or Intel) or Linux
-(x86_64 or arm64), checks its SHA-256 sum and puts `tfx` in `~/.local/bin`. Add
+(x86_64 or arm64), checks its SHA-256 sum and puts `terminal-files` in `~/.local/bin`, with
+`tfx` as its short name (a link to it). Add
 `-s -- --build` to build from source with cargo instead (it downloads the source archive,
 no git clone), or `-s -- --dir DIR` to install elsewhere.
 
-Update later with `tfx update`: it checks the latest release and, when it is newer, runs
-the same script for the folder `tfx` is in.
+Update later with `terminal-files update` (or `tfx update`): it checks the latest release and,
+when it is newer, runs the same script for the folder the binary is in.
 
-From a checkout: `cargo install --path .`
+From a checkout: `cargo install --path .`, then `ln -s terminal-files ~/.cargo/bin/tfx` for the
+short name.
 
 ## License
 
@@ -57,8 +59,9 @@ MIT, see [LICENSE](LICENSE).
 ## Use
 
 ```sh
-tfx [--mode auto|kitty|tui] [--hidden] [--choosedir FILE] [path]
-tfx update
+terminal-files [--mode auto|kitty|tui] [--hidden] [--choosedir FILE] [path]
+terminal-files update
+tfx ...            the short name, the same program
 ```
 
 Change the shell's folder on exit:

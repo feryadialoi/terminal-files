@@ -6,7 +6,7 @@ description = "A terminal file explorer with text (TUI) previews or high fidelit
 license = "MIT"
 
 [[bin]]
-name = "tfx"
+name = "terminal-files"
 path = "src/main.rs"
 
 [dependencies]

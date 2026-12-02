@@ -28,10 +28,11 @@ const REPO: &str = "https://github.com/feryadialoi/terminal-files";
 const INSTALL_SH: &str = "https://raw.githubusercontent.com/feryadialoi/terminal-files/main/install.sh";
 
 const USAGE: &str = "\
-tfx: terminal file explorer
+terminal-files (short name: tfx): terminal file explorer
 
-usage: tfx [options] [path]
-       tfx update             install the latest release in place of this tfx
+usage: terminal-files [options] [path]
+       terminal-files update  install the latest release in place of this one
+       tfx works anywhere terminal-files does
 
 options:
   --mode auto|kitty|tui   image previews through kitty graphics, or text only (default auto)
@@ -64,7 +65,7 @@ fn parse_args() -> Result<Args, String> {
                 std::process::exit(0);
             }
             "-V" | "--version" => {
-                println!("tfx {VERSION}");
+                println!("terminal-files {VERSION}");
                 std::process::exit(0);
             }
             "--hidden" => args.hidden = true,
@@ -84,7 +85,7 @@ fn parse_args() -> Result<Args, String> {
     Ok(args)
 }
 
-/// `tfx update`: runs install.sh for the folder this tfx is in, so the download and its
+/// `terminal-files update` (or `tfx update`): runs install.sh for the folder the real binary is in, so the download and its
 /// checksum check live in one place.
 fn update() -> ! {
     let dir = std::env::current_exe()
@@ -101,14 +102,14 @@ fn update() -> ! {
         .and_then(|url| url.rsplit('/').next().map(str::to_string))
         .filter(|tag| tag.starts_with('v'));
     let Some(latest) = latest else {
-        eprintln!("tfx update: could not find the latest release at {REPO}/releases");
+        eprintln!("terminal-files update: could not find the latest release at {REPO}/releases");
         std::process::exit(1);
     };
     if latest.trim_start_matches('v') == VERSION {
-        println!("tfx {VERSION} is the latest release");
+        println!("terminal-files {VERSION} is the latest release");
         std::process::exit(0);
     }
-    println!("updating tfx {VERSION} to {} in {}", latest.trim_start_matches('v'), dir.display());
+    println!("updating terminal-files {VERSION} to {} in {}", latest.trim_start_matches('v'), dir.display());
     let status = Command::new("sh")
         .args(["-c", &format!("curl -fsSL {INSTALL_SH} | sh -s -- --dir \"$1\""), "sh"])
         .arg(&dir)
@@ -116,7 +117,7 @@ fn update() -> ! {
     std::process::exit(match status {
         Ok(s) => s.code().unwrap_or(1),
         Err(e) => {
-            eprintln!("tfx update: {e}");
+            eprintln!("terminal-files update: {e}");
             1
         }
     });
@@ -129,7 +130,7 @@ fn main() -> io::Result<()> {
     let args = match parse_args() {
         Ok(a) => a,
         Err(e) => {
-            eprintln!("tfx: {e}\n\n{USAGE}");
+            eprintln!("terminal-files: {e}\n\n{USAGE}");
             std::process::exit(2);
         }
     };
